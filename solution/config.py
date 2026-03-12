@@ -18,14 +18,15 @@ TEMPERATURE = 0.1
 MAX_TOKENS = 4000
 
 # ── Token optimization thresholds ────────────────────────────────────────────
-CONFIDENT_FRAUD_THRESHOLD = 65
-CONFIDENT_SAFE_THRESHOLD = 20
+CONFIDENT_FRAUD_THRESHOLD = 40   # location+travel+one_more = confident fraud
+CONFIDENT_SAFE_THRESHOLD = 22    # slightly tighter safe band
 FALLBACK_THRESHOLD = (CONFIDENT_SAFE_THRESHOLD + CONFIDENT_FRAUD_THRESHOLD) / 2
-LLM_BATCH_SIZE = 15
+LLM_BATCH_SIZE = 25              # fewer round-trips
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 ROOT_DIR = Path(__file__).parent.parent
-DATA_FOLDER = os.getenv("DATA_FOLDER", "The Truman Show_train")
+# Strip any trailing /public suffix in case it was included in .env
+DATA_FOLDER = os.getenv("DATA_FOLDER", "The Truman Show_train").removesuffix("/public").removesuffix("\\public")
 
 def resolve_data_dir(folder: str) -> Path:
     """Search training/ then evaluation/ for the given folder name.

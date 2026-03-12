@@ -196,9 +196,17 @@ class FeatureEngineerAgent:
 
     # -- Signal Category 5: Phishing Correlation (up to 15pts) -------------
 
+    # Tx types where phishing/social-engineering attacks lead to fraud
+    _SUSPICIOUS_TX_TYPES = {"e-commerce", "in-person payment", "withdrawal"}
+
     def _phishing_signals(self, txn: TransactionRecord, user: UserProfile | None) -> dict[str, float]:
         signals: dict[str, float] = {}
         if not user:
+            return signals
+
+        # Only apply phishing signals to transaction types susceptible to social engineering.
+        # Salary and scheduled rent are automatic — phishing doesn't affect them.
+        if txn.transaction_type not in self._SUSPICIOUS_TX_TYPES:
             return signals
 
         phishing_kw = [

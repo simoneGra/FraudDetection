@@ -30,33 +30,18 @@ class Prediction:
     source: str      # "rule_high" | "rule_low" | "llm" | "rule_fallback"
 
 
-SYSTEM_PROMPT = """You are a fraud detection classifier for a financial system.
-
-Given a list of transactions with their risk signals and user context, classify each as:
-- 1 (FRAUD): transaction shows strong fraud indicators
-- 0 (LEGITIMATE): transaction appears to be normal behavior
-
-Consider these fraud indicators:
-- Transactions that don't match the user's normal spending patterns
-- Unusual amounts relative to salary or typical transactions
-- Transactions at unusual hours (late night)
-- Geographic impossibilities (user in one city, transaction in another)
-- Activity following phishing emails or suspicious SMS
-- First-time recipients with unusual amounts
-- Rapid bursts of transactions
-
-Err on the side of caution: only flag as fraud if signals are strong.
-False positives (blocking legitimate transactions) have economic cost.
-
-Respond with ONLY a JSON object: {"TRANSACTION_ID": 0_or_1, ...}
-No explanation, no markdown, just the JSON."""
+SYSTEM_PROMPT = """Fraud classifier. For each transaction: 1=FRAUD, 0=LEGIT.
+Fraud signals: impossible travel, amount anomaly, late hour, phishing precursor, first-time recipient.
+Be conservative: only flag 1 if signals are strong. False positives have real cost.
+Reply with ONLY JSON: {"TXN_ID": 0_or_1, ...}"""
 
 
 class FraudAnalyzerAgent:
     """Classifies transactions as fraud or legitimate, minimizing LLM usage."""
 
-    def __init__(self, langfuse_handler=None) -> None:
+    def __init__(self, session_id: str = "", langfuse_handler=None) -> None:
         self._llm: ChatOpenAI | None = None
+        self.session_id = session_id
         self.langfuse_handler = langfuse_handler
 
     @property
@@ -123,6 +108,12 @@ class FraudAnalyzerAgent:
         callbacks = [self.langfuse_handler] if self.langfuse_handler else []
 
         try:
+            # Per challenge tutorial: create CallbackHandler inside the LLM call,
+            # after update_current_trace sets the session_id on the active trace.
+            from utils.langfuse_tracker import get_callback_handler
+            handler = get_callback_handler(self.session_id)
+            callbacks = [handler] if handler else []
+
             response = self.llm.invoke(
                 [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=prompt)],
                 config={"callbacks": callbacks},
@@ -135,13 +126,13 @@ class FraudAnalyzerAgent:
     def _build_minimal_prompt(self, batch: dict[str, TransactionFeatures]) -> str:
         lines = []
         for tid, f in batch.items():
-            parts = [f"[{tid}]"]
-            parts.append(f"score={f.rule_risk_score:.0f}")
-            parts.append(f.feature_summary)
+            # Compact format: id score sig1=v sig2=v [user:job salary city] [phish:subject]
+            sig_str = " ".join(f"{k[:6]}={v:.0f}" for k, v in f.signals.items() if v > 0)
+            line = f"{tid} s={f.rule_risk_score:.0f} {f.feature_summary.split(' ', 1)[-1]} {sig_str}"
 
             if f.sender_user:
                 u = f.sender_user
-                parts.append(f"sender: {u.full_name}, {u.job}, salary={u.salary:.0f}, city={u.city}")
+                line += f" u={u.job[:8]},{u.salary//1000}k,{u.city[:6]}"
 
                 emails = self.bundle.emails.get(u.full_name, [])
                 for mail in emails:
@@ -149,12 +140,12 @@ class FraudAnalyzerAgent:
                     if any(kw in lower for kw in ["urgent", "verify", "suspend", "unauthorized"]):
                         subj = re.search(r'Subject:\s*(.+)', mail)
                         if subj:
-                            parts.append(f'phishing: "{subj.group(1).strip()[:60]}"')
+                            line += f" phish={subj.group(1).strip()[:40]!r}"
                         break
 
-            lines.append(" | ".join(parts))
+            lines.append(line)
 
-        lines.append(f"\nClassify these {len(batch)} transactions -> JSON only")
+        lines.append(f"\nJSON:")
         return "\n".join(lines)
 
     def _parse_response(
