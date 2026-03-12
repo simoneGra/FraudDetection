@@ -12,7 +12,7 @@ LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "https://challenges.reply.com/langfus
 TEAM_NAME = os.getenv("TEAM_NAME", "team")
 
 # ── Model ─────────────────────────────────────────────────────────────────────
-MODEL_ID = "gpt-4o-mini"
+MODEL_ID = "meta-llama/llama-3.1-8b-instruct"  
 BASE_URL = "https://openrouter.ai/api/v1"
 TEMPERATURE = 0.1
 MAX_TOKENS = 4000

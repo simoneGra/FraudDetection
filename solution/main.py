@@ -39,36 +39,33 @@ def main() -> None:
     print(f"Model      : {config.MODEL_ID}")
     print(f"{'='*60}\n")
 
-    tracer = PipelineTracer(session_id=session_id)
-    langfuse_handler = tracer.get_callback_handler()
+    with PipelineTracer(session_id=session_id) as tracer:
+        # -- Agent 1: Load data --------------------------------------------
+        with tracer.agent_span("DataLoaderAgent"):
+            bundle = DataLoaderAgent(data_dir=config.DATA_DIR).run()
+        print(f"  Loaded {len(bundle.transactions)} transactions, {len(bundle.users)} users\n")
 
-    # -- Agent 1: Load data ------------------------------------------------
-    with tracer.agent_span("DataLoaderAgent"):
-        bundle = DataLoaderAgent(data_dir=config.DATA_DIR).run()
-    print(f"  Loaded {len(bundle.transactions)} transactions, {len(bundle.users)} users\n")
+        # -- Agent 2: Compute features -------------------------------------
+        with tracer.agent_span("FeatureEngineerAgent"):
+            features = FeatureEngineerAgent().run(bundle)
+        print(f"  Feature engineering complete for {len(features)} transactions\n")
 
-    # -- Agent 2: Compute features -----------------------------------------
-    with tracer.agent_span("FeatureEngineerAgent"):
-        features = FeatureEngineerAgent().run(bundle)
-    print(f"  Feature engineering complete for {len(features)} transactions\n")
+        # -- Agent 3: Classify (token-optimized) ---------------------------
+        with tracer.agent_span("FraudAnalyzerAgent"):
+            predictions = FraudAnalyzerAgent(session_id=session_id).run(features, bundle)
 
-    # -- Agent 3: Classify (token-optimized) -------------------------------
-    with tracer.agent_span("FraudAnalyzerAgent"):
-        predictions = FraudAnalyzerAgent(langfuse_handler=langfuse_handler).run(features, bundle)
+        llm_count = sum(1 for p in predictions.values() if p.source == "llm")
+        rule_count = sum(1 for p in predictions.values() if p.source in ("rule_high", "rule_low"))
+        fallback_count = len(predictions) - llm_count - rule_count
+        print(f"  Rule-based: {rule_count} | LLM: {llm_count} | Fallback: {fallback_count}\n")
 
-    llm_count = sum(1 for p in predictions.values() if p.source == "llm")
-    rule_count = sum(1 for p in predictions.values() if p.source in ("rule_high", "rule_low"))
-    fallback_count = len(predictions) - llm_count - rule_count
-    print(f"  Rule-based: {rule_count} | LLM: {llm_count} | Fallback: {fallback_count}\n")
+        # -- Agent 4: Write output -----------------------------------------
+        with tracer.agent_span("OutputWriterAgent"):
+            output_path = OutputWriterAgent(
+                output_dir=config.OUTPUT_DIR,
+                eval_folder=eval_folder,
+            ).run(predictions)
 
-    # -- Agent 4: Write output ---------------------------------------------
-    with tracer.agent_span("OutputWriterAgent"):
-        output_path = OutputWriterAgent(
-            output_dir=config.OUTPUT_DIR,
-            eval_folder=eval_folder,
-        ).run(predictions)
-
-    tracer.flush()
     elapsed = time.time() - start
     print(f"Pipeline completed in {elapsed:.2f}s")
     print(f"Output: {output_path}\n")
