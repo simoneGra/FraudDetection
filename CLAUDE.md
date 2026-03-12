@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Multi-agent fraud detection pipeline for the Reply Challenge. Binary classification per entity: 0=legitimate, 1=fraud. Built to minimize LLM token usage while maintaining accuracy.
+Multi-agent fraud detection pipeline for the Reply Challenge. Binary classification per transaction: 0=legitimate, 1=fraud. Built to minimize LLM token usage while maintaining accuracy.
 
 **Scoring:** Detection Accuracy 30% · Economic Impact 30% · Agentic Efficiency 40%
 
@@ -21,7 +21,7 @@ pip install -r solution/requirements.txt
 cd solution && python3 main.py
 
 # Run on a specific dataset
-DATA_FOLDER=public_lev_2 python3 solution/main.py
+DATA_FOLDER="Brave New World_train" python3 solution/main.py
 ```
 
 Output: `output/predictions_<DATA_FOLDER>.txt`
@@ -35,17 +35,17 @@ LANGFUSE_PUBLIC_KEY=...
 LANGFUSE_SECRET_KEY=...
 LANGFUSE_HOST=https://challenges.reply.com/langfuse
 TEAM_NAME=your-team-name
-DATA_FOLDER=public_lev_1_ev
+DATA_FOLDER=The Truman Show_train
 ```
 
 ## Architecture
 
 4-agent sequential pipeline in `solution/agents/`:
 
-1. **DataLoaderAgent** — loads dataset files into `DataBundle`
-2. **FeatureEngineerAgent** — computes per-entity risk score (0–100) and features
-3. **FraudAnalyzerAgent** — classifies entities; skips LLM for confident cases, one batched LLM call for ambiguous ones
-4. **OutputWriterAgent** — writes fraud entity IDs to output file (sorted, one per line)
+1. **DataLoaderAgent** — loads 5 data sources (transactions.csv, users.json, locations.json, mails.json, sms.json) into `DataBundle` with IBAN and BioTag linkage maps
+2. **FeatureEngineerAgent** — computes per-transaction risk score (0–100) using 5 signal categories: amount anomalies, temporal anomalies, geographic anomalies, counterparty anomalies, phishing correlation
+3. **FraudAnalyzerAgent** — classifies transactions; skips LLM for confident cases, batched LLM call for ambiguous ones
+4. **OutputWriterAgent** — writes fraud Transaction IDs to output file (sorted, one per line)
 
 ## Token Optimization
 
@@ -57,14 +57,17 @@ Rule score:   0 ─── 20 ──────────── 65 ─── 1
 
 Thresholds in `solution/config.py`: `CONFIDENT_FRAUD_THRESHOLD=65`, `CONFIDENT_SAFE_THRESHOLD=20`
 
-## What to implement when dataset arrives
+## Data Sources
 
-1. `agents/data_loader.py` — fill `TransactionRecord` fields, implement `_load_transactions()`
-2. `agents/feature_engineer.py` — add computed fields to `EntityFeatures`, implement `_compute_risk_score()`
-3. `agents/fraud_analyzer.py` — rewrite `SYSTEM_PROMPT` and `_build_minimal_prompt()` with real signals
-4. `agents/output_writer.py` — confirm output format matches challenge spec
+Each dataset folder contains a `public/` subdirectory with:
+- `transactions.csv` — financial transactions (sender_id, recipient_id, amount, type, timestamp, etc.)
+- `users.json` — user profiles (name, salary, job, IBAN, city, description)
+- `locations.json` — GPS tracking via `biotag` field
+- `mails.json` — email content (linked to users via To: header)
+- `sms.json` — SMS messages (linked to users via first-name greeting)
 
 ## Known Behaviors
 
 - Langfuse "Context error: No active span" at startup — cosmetic, non-blocking
-- `MAX_TOKENS` in config.py must be ≥ 4000 if using a reasoning model (e.g. stepfun)
+- Pipeline degrades gracefully when Langfuse credentials are missing
+- `MAX_TOKENS` in config.py must be ≥ 4000 for batched LLM calls
