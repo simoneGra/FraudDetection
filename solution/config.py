@@ -12,33 +12,33 @@ LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "https://challenges.reply.com/langfus
 TEAM_NAME = os.getenv("TEAM_NAME", "team")
 
 # ── Model ─────────────────────────────────────────────────────────────────────
-MODEL_ID = "gpt-4o-mini"          # TODO: swap to preferred model
+MODEL_ID = "gpt-4o-mini"
 BASE_URL = "https://openrouter.ai/api/v1"
 TEMPERATURE = 0.1
-MAX_TOKENS = 1000                  # TODO: increase if using reasoning model
+MAX_TOKENS = 4000
 
 # ── Token optimization thresholds ────────────────────────────────────────────
-# rule_score >= this → label=1 without LLM
 CONFIDENT_FRAUD_THRESHOLD = 65
-# rule_score <= this → label=0 without LLM
 CONFIDENT_SAFE_THRESHOLD = 20
+FALLBACK_THRESHOLD = (CONFIDENT_SAFE_THRESHOLD + CONFIDENT_FRAUD_THRESHOLD) / 2
+LLM_BATCH_SIZE = 15
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 ROOT_DIR = Path(__file__).parent.parent
-DATA_FOLDER = os.getenv("DATA_FOLDER", "public_lev_1")
+DATA_FOLDER = os.getenv("DATA_FOLDER", "The Truman Show_train")
 
-def _resolve_data_dir(folder: str) -> Path:
-    """Search training/ then evaluation/ for the given folder name."""
+def resolve_data_dir(folder: str) -> Path:
+    """Search training/ then evaluation/ for the given folder name.
+    Returns the public/ subdirectory containing the actual data files."""
+    for subdir in ("training", "evaluation"):
+        candidate = ROOT_DIR / "data" / subdir / folder / "public"
+        if candidate.exists():
+            return candidate
     for subdir in ("training", "evaluation"):
         candidate = ROOT_DIR / "data" / subdir / folder
         if candidate.exists():
             return candidate
     raise FileNotFoundError(f"Dataset folder '{folder}' not found in data/training or data/evaluation")
 
-TRAIN_DIR = ROOT_DIR / "data" / "training" / "public_lev_1"
-EVAL_DIR = _resolve_data_dir(DATA_FOLDER)
+DATA_DIR = resolve_data_dir(DATA_FOLDER)
 OUTPUT_DIR = ROOT_DIR / "output"
-
-# ── Fraud signals ─────────────────────────────────────────────────────────────
-# TODO: populate with signal types from actual dataset
-FRAUD_SIGNAL_TYPES: set[str] = set()

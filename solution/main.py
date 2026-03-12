@@ -1,22 +1,21 @@
 """Main orchestrator for the fraud detection pipeline.
 
 Runs the 4-agent pipeline:
-    DataLoaderAgent → FeatureEngineerAgent → FraudAnalyzerAgent → OutputWriterAgent
+    DataLoaderAgent -> FeatureEngineerAgent -> FraudAnalyzerAgent -> OutputWriterAgent
 
-Token optimization is handled inside FraudAnalyzerAgent — most entities are
-classified by rule-based scoring alone with zero LLM tokens.
+Token optimization is handled inside FraudAnalyzerAgent -- most transactions
+are classified by rule-based scoring alone with zero LLM tokens.
 
 Usage:
     cd solution && python3 main.py
 
 Environment:
-    DATA_FOLDER=<folder_name>  (default: public_lev_1, searched in data/training then data/evaluation)
+    DATA_FOLDER=<folder_name>  (default: The Truman Show_train)
 """
 import sys
 import time
 from pathlib import Path
 
-# Add solution/ to path so agents can import config
 sys.path.insert(0, str(Path(__file__).parent))
 
 import config
@@ -36,34 +35,33 @@ def main() -> None:
     print(f"Fraud Detection Pipeline")
     print(f"Session ID : {session_id}")
     print(f"Dataset    : {eval_folder}")
+    print(f"Data dir   : {config.DATA_DIR}")
     print(f"Model      : {config.MODEL_ID}")
     print(f"{'='*60}\n")
 
     tracer = PipelineTracer(session_id=session_id)
     langfuse_handler = tracer.get_callback_handler()
 
-    # ── Agent 1: Load data ────────────────────────────────────────────────────
+    # -- Agent 1: Load data ------------------------------------------------
     with tracer.agent_span("DataLoaderAgent"):
-        bundle = DataLoaderAgent(
-            train_dir=config.TRAIN_DIR,
-            eval_dir=config.EVAL_DIR,
-        ).run()
-    print(f"  Loaded {len(bundle.entity_ids)} entities\n")
+        bundle = DataLoaderAgent(data_dir=config.DATA_DIR).run()
+    print(f"  Loaded {len(bundle.transactions)} transactions, {len(bundle.users)} users\n")
 
-    # ── Agent 2: Compute features ─────────────────────────────────────────────
+    # -- Agent 2: Compute features -----------------------------------------
     with tracer.agent_span("FeatureEngineerAgent"):
         features = FeatureEngineerAgent().run(bundle)
-    print(f"  Feature engineering complete for {len(features)} entities\n")
+    print(f"  Feature engineering complete for {len(features)} transactions\n")
 
-    # ── Agent 3: Classify (token-optimized) ───────────────────────────────────
+    # -- Agent 3: Classify (token-optimized) -------------------------------
     with tracer.agent_span("FraudAnalyzerAgent"):
-        predictions = FraudAnalyzerAgent(langfuse_handler=langfuse_handler).run(features)
+        predictions = FraudAnalyzerAgent(langfuse_handler=langfuse_handler).run(features, bundle)
 
     llm_count = sum(1 for p in predictions.values() if p.source == "llm")
-    rule_count = len(predictions) - llm_count
-    print(f"  Rule-based: {rule_count} entities | LLM: {llm_count} entities\n")
+    rule_count = sum(1 for p in predictions.values() if p.source in ("rule_high", "rule_low"))
+    fallback_count = len(predictions) - llm_count - rule_count
+    print(f"  Rule-based: {rule_count} | LLM: {llm_count} | Fallback: {fallback_count}\n")
 
-    # ── Agent 4: Write output ─────────────────────────────────────────────────
+    # -- Agent 4: Write output ---------------------------------------------
     with tracer.agent_span("OutputWriterAgent"):
         output_path = OutputWriterAgent(
             output_dir=config.OUTPUT_DIR,

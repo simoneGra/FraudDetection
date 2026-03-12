@@ -1,56 +1,59 @@
-"""Agent 3 — FraudAnalyzerAgent
+"""Agent 3 -- FraudAnalyzerAgent
 
 LLM-based fraud classification with token optimization.
 
-Token optimization strategy:
-    rule_score >= CONFIDENT_FRAUD_THRESHOLD  →  label=1, no LLM
-    rule_score <= CONFIDENT_SAFE_THRESHOLD   →  label=0, no LLM
-    20 < score < 65                          →  single batched LLM call
-
-Only entities in the ambiguous range are sent to the LLM, in one batch.
-LLM is lazily initialized — if all entities are confident, 0 tokens are used.
-
-TODO tomorrow:
-- Write SYSTEM_PROMPT based on actual fraud signals from dataset
-- Implement _build_minimal_prompt() with compact feature representation
-- Implement _parse_response() to extract JSON labels from LLM output
+Three tiers:
+    rule_score >= CONFIDENT_FRAUD_THRESHOLD  ->  label=1, no LLM
+    rule_score <= CONFIDENT_SAFE_THRESHOLD   ->  label=0, no LLM
+    ambiguous range                          ->  batched LLM call(s)
 """
 from __future__ import annotations
 import json
+import re
 from dataclasses import dataclass
 
 from langchain_openai import ChatOpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
 
-import sys
-import os
+import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import config
-from agents.feature_engineer import EntityFeatures
+from agents.feature_engineer import TransactionFeatures
+from agents.data_loader import DataBundle
 
 
 @dataclass
 class Prediction:
-    """Final classification for one entity."""
-    entity_id: str
-    label: int      # 0 = legitimate, 1 = fraud
-    source: str     # "rule_high" | "rule_low" | "llm" | "rule_fallback"
+    """Final classification for one transaction."""
+    transaction_id: str
+    label: int       # 0 = legitimate, 1 = fraud
+    source: str      # "rule_high" | "rule_low" | "llm" | "rule_fallback"
 
 
-# TODO: rewrite this prompt based on actual fraud signals from dataset
-SYSTEM_PROMPT = """You are a fraud detection classifier.
+SYSTEM_PROMPT = """You are a fraud detection classifier for a financial system.
 
-Given a list of entities with their risk features, classify each as:
-- 1 (FRAUD): entity shows strong fraud indicators
-- 0 (LEGITIMATE): entity appears to be normal behavior
+Given a list of transactions with their risk signals and user context, classify each as:
+- 1 (FRAUD): transaction shows strong fraud indicators
+- 0 (LEGITIMATE): transaction appears to be normal behavior
 
-Respond with ONLY a JSON object: {"ENTITY_ID": 0_or_1, ...}
+Consider these fraud indicators:
+- Transactions that don't match the user's normal spending patterns
+- Unusual amounts relative to salary or typical transactions
+- Transactions at unusual hours (late night)
+- Geographic impossibilities (user in one city, transaction in another)
+- Activity following phishing emails or suspicious SMS
+- First-time recipients with unusual amounts
+- Rapid bursts of transactions
 
-TODO: add specific fraud classification rules based on dataset signals.
-"""
+Err on the side of caution: only flag as fraud if signals are strong.
+False positives (blocking legitimate transactions) have economic cost.
+
+Respond with ONLY a JSON object: {"TRANSACTION_ID": 0_or_1, ...}
+No explanation, no markdown, just the JSON."""
 
 
 class FraudAnalyzerAgent:
-    """Classifies entities as fraud (1) or legitimate (0), minimizing LLM usage."""
+    """Classifies transactions as fraud or legitimate, minimizing LLM usage."""
 
     def __init__(self, langfuse_handler=None) -> None:
         self._llm: ChatOpenAI | None = None
@@ -58,7 +61,6 @@ class FraudAnalyzerAgent:
 
     @property
     def llm(self) -> ChatOpenAI:
-        """Lazily initialize LLM — only created if ambiguous cases exist."""
         if self._llm is None:
             self._llm = ChatOpenAI(
                 api_key=config.OPENROUTER_API_KEY,
@@ -69,12 +71,12 @@ class FraudAnalyzerAgent:
             )
         return self._llm
 
-    def run(self, features: dict[str, EntityFeatures]) -> dict[str, Prediction]:
-        """Classify all entities. Uses LLM only for ambiguous cases.
-
-        Returns:
-            dict mapping entity_id → Prediction
-        """
+    def run(
+        self,
+        features: dict[str, TransactionFeatures],
+        bundle: DataBundle,
+    ) -> dict[str, Prediction]:
+        self.bundle = bundle
         confident, ambiguous = self._split_by_confidence(features)
         predictions: dict[str, Prediction] = dict(confident)
 
@@ -85,76 +87,80 @@ class FraudAnalyzerAgent:
         return predictions
 
     def _split_by_confidence(
-        self, features: dict[str, EntityFeatures]
-    ) -> tuple[dict[str, Prediction], dict[str, EntityFeatures]]:
-        """Split entities into confident predictions and ambiguous cases.
-
-        Returns:
-            (confident_predictions, ambiguous_features)
-        """
+        self, features: dict[str, TransactionFeatures]
+    ) -> tuple[dict[str, Prediction], dict[str, TransactionFeatures]]:
         confident: dict[str, Prediction] = {}
-        ambiguous: dict[str, EntityFeatures] = {}
+        ambiguous: dict[str, TransactionFeatures] = {}
 
-        for entity_id, f in features.items():
+        for tid, f in features.items():
             if f.rule_risk_score >= config.CONFIDENT_FRAUD_THRESHOLD:
-                confident[entity_id] = Prediction(entity_id=entity_id, label=1, source="rule_high")
+                confident[tid] = Prediction(transaction_id=tid, label=1, source="rule_high")
             elif f.rule_risk_score <= config.CONFIDENT_SAFE_THRESHOLD:
-                confident[entity_id] = Prediction(entity_id=entity_id, label=0, source="rule_low")
+                confident[tid] = Prediction(transaction_id=tid, label=0, source="rule_low")
             else:
-                ambiguous[entity_id] = f
+                ambiguous[tid] = f
 
         return confident, ambiguous
 
     def _classify_with_llm(
-        self, ambiguous: dict[str, EntityFeatures]
+        self, ambiguous: dict[str, TransactionFeatures]
     ) -> dict[str, Prediction]:
-        """Make a single batched LLM call for all ambiguous entities.
+        items = list(ambiguous.items())
+        all_predictions: dict[str, Prediction] = {}
 
-        Returns:
-            dict mapping entity_id → Prediction (source="llm")
-        """
-        prompt = self._build_minimal_prompt(ambiguous)
+        for i in range(0, len(items), config.LLM_BATCH_SIZE):
+            batch = dict(items[i : i + config.LLM_BATCH_SIZE])
+            print(f"  [FraudAnalyzer] LLM batch {i // config.LLM_BATCH_SIZE + 1}: {len(batch)} transactions")
+            batch_preds = self._call_llm_batch(batch)
+            all_predictions.update(batch_preds)
+
+        return all_predictions
+
+    def _call_llm_batch(
+        self, batch: dict[str, TransactionFeatures]
+    ) -> dict[str, Prediction]:
+        prompt = self._build_minimal_prompt(batch)
         callbacks = [self.langfuse_handler] if self.langfuse_handler else []
 
         try:
-            from langchain_core.messages import SystemMessage, HumanMessage
             response = self.llm.invoke(
                 [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=prompt)],
                 config={"callbacks": callbacks},
             )
-            return self._parse_response(response.content, ambiguous)
+            return self._parse_response(response.content, batch)
         except Exception as e:
-            print(f"[FraudAnalyzer] LLM call failed: {e} — falling back to rule predictions")
-            return {
-                eid: Prediction(entity_id=eid, label=f.rule_prediction, source="rule_fallback")
-                for eid, f in ambiguous.items()
-            }
+            print(f"  [FraudAnalyzer] LLM call failed: {e} -- falling back to rules")
+            return self._fallback_predictions(batch)
 
-    def _build_minimal_prompt(self, ambiguous: dict[str, EntityFeatures]) -> str:
-        """Build a compact prompt containing only ambiguous entities.
-
-        TODO: adapt format to include the 2-3 strongest signals from the dataset.
-        Example compact line format:
-            [ENTITY_ID] txns=N score=S <signal1>=V <signal2>=V
-        """
-        # TODO: implement compact prompt using EntityFeatures fields
+    def _build_minimal_prompt(self, batch: dict[str, TransactionFeatures]) -> str:
         lines = []
-        for eid, f in ambiguous.items():
-            lines.append(f"[{eid}] score={f.rule_risk_score:.1f} {f.feature_summary}")
-        entities_to_classify = list(ambiguous.keys())
-        lines.append(f"\nClassify {entities_to_classify} → JSON only")
+        for tid, f in batch.items():
+            parts = [f"[{tid}]"]
+            parts.append(f"score={f.rule_risk_score:.0f}")
+            parts.append(f.feature_summary)
+
+            if f.sender_user:
+                u = f.sender_user
+                parts.append(f"sender: {u.full_name}, {u.job}, salary={u.salary:.0f}, city={u.city}")
+
+                emails = self.bundle.emails.get(u.full_name, [])
+                for mail in emails:
+                    lower = mail.lower()
+                    if any(kw in lower for kw in ["urgent", "verify", "suspend", "unauthorized"]):
+                        subj = re.search(r'Subject:\s*(.+)', mail)
+                        if subj:
+                            parts.append(f'phishing: "{subj.group(1).strip()[:60]}"')
+                        break
+
+            lines.append(" | ".join(parts))
+
+        lines.append(f"\nClassify these {len(batch)} transactions -> JSON only")
         return "\n".join(lines)
 
     def _parse_response(
-        self, response: str, ambiguous: dict[str, EntityFeatures]
+        self, response: str, batch: dict[str, TransactionFeatures]
     ) -> dict[str, Prediction]:
-        """Parse LLM JSON response into Prediction objects.
-
-        Falls back to rule predictions for any entity not found in response.
-        """
-        # TODO: make parsing robust to LLM wrapping JSON in markdown code blocks
         try:
-            # Strip markdown code fences if present
             clean = response.strip()
             if clean.startswith("```"):
                 clean = clean.split("```")[1]
@@ -162,14 +168,25 @@ class FraudAnalyzerAgent:
                     clean = clean[4:]
             labels: dict[str, int] = json.loads(clean.strip())
         except (json.JSONDecodeError, IndexError):
-            print(f"[FraudAnalyzer] Failed to parse LLM response — using rule fallback")
-            return {
-                eid: Prediction(entity_id=eid, label=f.rule_prediction, source="rule_fallback")
-                for eid, f in ambiguous.items()
-            }
+            print(f"  [FraudAnalyzer] Failed to parse LLM response -- using fallback")
+            return self._fallback_predictions(batch)
 
         predictions: dict[str, Prediction] = {}
-        for eid, f in ambiguous.items():
-            label = labels.get(eid, f.rule_prediction)
-            predictions[eid] = Prediction(entity_id=eid, label=int(label), source="llm")
+        for tid, f in batch.items():
+            label = labels.get(tid)
+            if label is None:
+                label = 1 if f.rule_risk_score > config.FALLBACK_THRESHOLD else 0
+                predictions[tid] = Prediction(transaction_id=tid, label=int(label), source="rule_fallback")
+            else:
+                predictions[tid] = Prediction(transaction_id=tid, label=int(label), source="llm")
         return predictions
+
+    def _fallback_predictions(self, batch: dict[str, TransactionFeatures]) -> dict[str, Prediction]:
+        return {
+            tid: Prediction(
+                transaction_id=tid,
+                label=1 if f.rule_risk_score > config.FALLBACK_THRESHOLD else 0,
+                source="rule_fallback",
+            )
+            for tid, f in batch.items()
+        }

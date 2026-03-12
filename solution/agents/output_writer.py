@@ -1,13 +1,8 @@
-"""Agent 4 — OutputWriterAgent
+"""Agent 4 -- OutputWriterAgent
 
 Writes final fraud predictions to the output file.
-
-Output format: one entity_id per line, only entities classified as fraud (label=1).
-Sorted alphabetically for deterministic output.
-
-TODO tomorrow:
-- Confirm output format required by the challenge (may differ from this default)
-- Adjust filename pattern if needed
+Output: one Transaction ID per line, only transactions classified as fraud (label=1).
+Sorted for deterministic output.
 """
 from __future__ import annotations
 from pathlib import Path
@@ -22,13 +17,8 @@ class OutputWriterAgent:
         self.eval_folder = eval_folder
 
     def run(self, predictions: dict[str, Prediction]) -> Path:
-        """Write predictions to output file and print summary.
-
-        Returns:
-            Path to the written output file.
-        """
         fraud_ids = sorted(
-            eid for eid, pred in predictions.items() if pred.label == 1
+            tid for tid, pred in predictions.items() if pred.label == 1
         )
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -48,11 +38,13 @@ class OutputWriterAgent:
         flagged = len(fraud_ids)
         print(f"\n{'='*50}")
         print(f"Predictions written to: {output_path}")
-        print(f"Total entities evaluated: {total}")
+        print(f"Total transactions evaluated: {total}")
         print(f"Flagged as fraud: {flagged} / {total}")
         if fraud_ids:
-            print("Fraud entities:")
-            for eid in fraud_ids:
-                src = predictions[eid].source
-                print(f"  {eid} (source: {src})")
+            print("Fraud transactions:")
+            for tid in fraud_ids[:20]:
+                src = predictions[tid].source
+                print(f"  {tid} (source: {src})")
+            if len(fraud_ids) > 20:
+                print(f"  ... and {len(fraud_ids) - 20} more")
         print(f"{'='*50}\n")
